@@ -3806,6 +3806,32 @@ def _recursos_contenedor():
     return out
 
 
+def _frescura_datos():
+    """De cuando son los datos que esta sirviendo la app.
+
+    Los precios salen SOLO de price_list.xlsx, un archivo del repo: lo que ve
+    la farmacia es el ultimo push que salio bien. Si la cadena nocturna se
+    corta, los precios se congelan sin que nadie se entere.
+
+    No se puede usar el mtime del archivo: en Render es la fecha del deploy,
+    no de cuando se genero el dato. El sello lo escribe sync_diario.bat
+    (sync_estado.json) y viaja en el mismo commit que los archivos.
+    """
+    from datetime import datetime
+    ruta = os.path.join(BASE_DIR, 'sync_estado.json')
+    try:
+        with open(ruta, encoding='utf-8') as f:
+            sello = json.load(f)
+        mt = datetime.fromisoformat(sello['sincronizado_en'])
+        dias = (datetime.now(_AR) - mt).days
+        return {'sincronizado_en': mt.strftime('%Y-%m-%d %H:%M'), 'dias': dias,
+                'alerta': dias >= 2,
+                'detalle': 'precios y stock al dia' if dias < 2 else
+                           f'OJO: los precios son de hace {dias} dias'}
+    except (OSError, ValueError, KeyError) as e:
+        return {'error': f'{type(e).__name__}: sin sello de sync'}
+
+
 @app.route('/api/health', methods=['GET'])
 def api_health():
     """Endpoint liviano para el keepalive (evita que Render duerma el servicio)."""
@@ -3818,6 +3844,7 @@ def api_health():
         'concurrencia': _info_concurrencia(),
         'en_render': EN_RENDER,
         'precalentado': _precalentado_info,
+        'frescura_datos': _frescura_datos(),
     })
 
 
