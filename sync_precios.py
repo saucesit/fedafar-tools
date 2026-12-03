@@ -162,6 +162,92 @@ def download_price_list(page: Page) -> bool:
     return True
 
 
+# ── Lectura de la grilla (trae Contado y Cta Cte) ──────────────────────────────
+#
+# El boton Excel de Genexus exporta SOLO Precio Costo. Con eso la app tenia que
+# inventar el precio multiplicando el costo por una constante, y eso estaba mal
+# en 476 de 529 productos: los markups reales no son uniformes (x1.24 en 459
+# productos, x1.26 en 53, x1.18 en 13, x1.367 en el algodon). La grilla de la
+# pantalla si muestra las tres columnas, asi que se leen de ahi.
+#
+# Si esto falla por cualquier motivo se cae al export de siempre: es preferible
+# una lista con solo el costo a quedarse sin lista.
+
+JS_FILAS = """() => {
+    const t = document.getElementById('W0033GridContainerTbl');
+    if (!t) return [];
+    return [...t.querySelectorAll('tr')]
+        .map(tr => [...tr.querySelectorAll('td')].map(c => (c.textContent||'').trim()))
+        .filter(r => r.length >= 13);
+}"""
+
+
+def _num(txt):
+    """'3.533,11' -> 3533.11 (formato argentino)."""
+    try:
+        return float(str(txt).replace('.', '').replace(',', '.'))
+    except (TypeError, ValueError):
+        return None
+
+
+def leer_grilla(page: Page):
+    """Pagina la grilla de articulos y devuelve las filas con los 3 precios."""
+    try:
+        page.locator("#W0033vLISTAPRECIOARTICULONOMBRECOMPUESTO").fill("")
+        page.locator("#W0033vLISTAPRECIOARTICULONOMBRECOMPUESTO").press("Enter")
+        page.wait_for_timeout(2500)
+    except Exception as e:
+        print(f"  [AVISO] no pude limpiar el buscador de la grilla: {e}")
+
+    try:   # 50 por pagina en vez de 15, para dar menos vueltas
+        page.get_by_text("50 filas", exact=True).first.click()
+        page.wait_for_timeout(3000)
+    except Exception:
+        pass
+
+    filas, vistos, pag = [], set(), 0
+    while pag < 80:
+        pag += 1
+        nuevas = 0
+        for r in page.evaluate(JS_FILAS):
+            k = '|'.join(r)
+            if k not in vistos:
+                vistos.add(k)
+                filas.append(r)
+                nuevas += 1
+        if nuevas == 0:
+            break
+        try:
+            sig = page.get_by_text("Sig", exact=True).first
+            if not sig.is_visible():
+                break
+            sig.click()
+            page.wait_for_timeout(2600)
+        except Exception:
+            break
+    print(f"  [OK] {len(filas)} filas leidas de la grilla ({pag} paginas).")
+    return filas
+
+
+def guardar_lista(filas) -> bool:
+    """Arma price_list.xlsx con Codigo/Articulo/Laboratorio/Costo/Contado/CtaCte."""
+    import pandas as pd
+    datos = []
+    for r in filas:
+        costo, contado, ctacte = _num(r[10]), _num(r[11]), _num(r[12])
+        if not costo or costo <= 0:
+            continue
+        datos.append({'Código': r[5], 'Artículo': r[6], 'Laboratorio': r[8],
+                      'Precio Costo': costo, 'Contado': contado, 'Cta Cte': ctacte})
+    if len(datos) < 400:
+        print(f"  [AVISO] solo {len(datos)} productos con precio: parece incompleto.")
+        return False
+    con_cc = sum(1 for d in datos if d['Cta Cte'])
+    pd.DataFrame(datos).to_excel(OUTPUT_PATH, index=False)
+    print(f"  [OK] price_list.xlsx escrito: {len(datos)} productos, {con_cc} con Cta Cte.")
+    return True
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -179,7 +265,20 @@ if __name__ == "__main__":
             browser.close()
             exit(1)
 
-        success = download_price_list(page)
+        # Camino principal: leer la grilla, que trae los 3 precios.
+        success = False
+        try:
+            page.goto(f"{BASE_URL}/vta_listaspreciosview.aspx?1,DSP,#Articulos",
+                      timeout=20000)
+            page.wait_for_load_state("networkidle", timeout=20000)
+            success = guardar_lista(leer_grilla(page))
+        except Exception as e:
+            print(f"  [AVISO] fallo la lectura de la grilla: {type(e).__name__}: {e}")
+
+        if not success:
+            print("  Volviendo al export de Excel (solo Precio Costo).")
+            success = download_price_list(page)
+
         browser.close()
 
     if success:

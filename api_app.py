@@ -868,6 +868,36 @@ def fuzzy_stock_match(price_name, stock_dict, indice=None):
             return stock_val
     return None
 
+def _leer_lista_precios(ruta):
+    """Lee price_list.xlsx buscando la fila del encabezado, sin contarla a ciegas.
+
+    El `skiprows=2, header=0` anterior quedaba corrido una fila: el encabezado
+    real del export de Genexus esta en la fila 4, asi que pandas tomaba una
+    fila vacia como encabezado y TODAS las columnas salian 'unnamed:_N'. Por
+    eso `tiene_contado` / `tiene_ctacte` no podian dar verdadero nunca y la
+    app siempre inventaba el precio multiplicando el costo, aunque el archivo
+    trajera los precios reales.
+
+    Busca la fila que contiene 'Precio Costo' y la usa como encabezado, asi
+    sirve tanto para el archivo que arma sync_precios.py como para el export
+    crudo de Genexus, y no se rompe si Genexus cambia el relleno de arriba.
+    """
+    crudo = pd.read_excel(ruta, header=None)
+    fila_cab = None
+    for i in range(min(12, len(crudo))):
+        celdas = [str(c).strip().lower() for c in crudo.iloc[i].tolist()]
+        if any('precio costo' in c or c == 'precio_costo' for c in celdas):
+            fila_cab = i
+            break
+    if fila_cab is None:
+        # Sin encabezado reconocible: ultimo recurso, el layout viejo.
+        print("[WARN lista precios] no encontre el encabezado, uso skiprows=3")
+        fila_cab = 3
+    df = pd.read_excel(ruta, skiprows=fila_cab, header=0)
+    df.columns = [str(c).strip().lower().replace(' ', '_') for c in df.columns]
+    return df
+
+
 _price_cache: dict = {}   # { tipo: (timestamp, [products]) }
 # 1 hora (antes 15 minutos). Los datos de origen (price_list.xlsx y
 # stock_data.json) se actualizan una vez por dia con sync_diario.bat, que
@@ -894,10 +924,16 @@ def parse_price_list(tipo='contado', incluir_costo=False):
     es_empleado = tipo in ('empleado', 'jefe', 'admin', 'farmaceutico', 'jefe_deposito')
 
     try:
-        df = pd.read_excel(PRICE_LIST_PATH, skiprows=2, header=0)
-        df.columns = [str(c).strip().lower().replace(' ', '_') for c in df.columns]
+        df = _leer_lista_precios(PRICE_LIST_PATH)
 
+        # Contado: regla de la casa, costo x 1.195. Genexus factura la mayoria
+        # a x1.19, asi que la app muestra ~0.42% de mas. Es intencional
+        # (decision de Facundo, dic-2026); la columna 'contado' del Excel se
+        # guarda igual, para poder auditar la diferencia cuando haga falta.
         MARKUP_C  = 1.195
+        # Cta Cte: solo se usa si el Excel NO trae la columna real. No hay un
+        # markup unico (x1.24 en 459 productos, x1.26 en 53, x1.367 en el
+        # algodon), asi que calcularlo daba mal en 475 de 529.
         MARKUP_CC = 1.26
 
         # Columna de costo base (siempre existe)
@@ -922,10 +958,10 @@ def parse_price_list(tipo='contado', incluir_costo=False):
     for id_counter, (_, row) in enumerate(df.iterrows(), start=1):
         costo = float(row[col_costo])
 
-        # Usar precios explícitos si el Excel los tiene, sino aplicar markup
-        price_contado = round(float(row['contado']), 2) if tiene_contado and row['contado'] > 0 \
-                        else round(costo * MARKUP_C, 2)
-        price_ctacte  = round(float(row['cta_cte']),  2) if tiene_ctacte  and row['cta_cte']  > 0 \
+        # Contado se calcula siempre con la regla de la casa (ver MARKUP_C).
+        price_contado = round(costo * MARKUP_C, 2)
+        # Cta Cte sale del precio REAL de Genexus cuando el Excel lo trae.
+        price_ctacte  = round(float(row['cta_cte']), 2) if tiene_ctacte and row['cta_cte'] > 0 \
                         else round(costo * MARKUP_CC, 2)
 
         # price_val = precio principal de referencia (para IVA y clientes normales)
