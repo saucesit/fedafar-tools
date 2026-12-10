@@ -370,9 +370,17 @@ async function abrirVentaInf() {
     _viCart = []; _viRenderCart(); _viMsg('');
     document.getElementById('vi-search').value = ''; document.getElementById('vi-search-results').innerHTML = '';
     const _viClienteEl = document.getElementById('vi-cliente'); if (_viClienteEl) _viClienteEl.value = '';
-    if (!_viProductos.length) {
-        try { const r = await fetch(`${BASE_URL}/api/venta-inf/productos`, { credentials: 'include' }); if (r.ok) _viProductos = await r.json(); } catch (e) {}
-    }
+    // Se refresca cada vez que se abre, no una sola vez por carga de pagina.
+    // Antes era `if (!_viProductos.length)`: si entraba una compra nueva a
+    // Genexus despues de abrir la app, el producto no aparecia hasta recargar.
+    // Si falla el fetch se conserva la lista anterior, asi sigue andando sin red.
+    try {
+        const r = await fetch(`${BASE_URL}/api/venta-inf/productos`, { credentials: 'include' });
+        if (r.ok) {
+            const lista = await r.json();
+            if (Array.isArray(lista) && lista.length) _viProductos = lista;
+        }
+    } catch (e) { console.warn('venta-inf productos:', e); }
     _viCargarPendientes();
 }
 
