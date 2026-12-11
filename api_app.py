@@ -97,6 +97,35 @@ class ClientUser(UserMixin):
         self.tipo_precio     = data['tipo_precio']
         self.genexus_client_id = data.get('genexus_client_id')
 
+def _base_caida(e):
+    """¿Esta excepcion es la base de datos caida, y no un usuario inexistente?
+
+    Importa para el login: antes CUALQUIER excepcion de Supabase se devolvia
+    como 'Usuario o contraseña incorrectos'. El 11/12/2026 Supabase corto el
+    proyecto por exceder la cuota de egress (HTTP 402) y durante horas las
+    farmacias vieron que su clave no andaba, llamaron, y el diagnostico se
+    demoro porque el mensaje mentia sobre el motivo.
+
+    'No hay fila' (PGRST116, que tira .single() cuando no encuentra nada) SI
+    es credencial invalida. Todo lo demas -404 de proyecto, 402 de cuota, 5xx,
+    timeout, DNS- es la base, y hay que decirlo asi.
+    """
+    codigo = getattr(e, 'code', None)
+    if str(codigo) == 'PGRST116':          # cero filas: usuario que no existe
+        return False
+    if str(codigo) in ('402', '403', '429', '500', '502', '503', '504'):
+        return True
+    texto = f"{type(e).__name__} {e}".lower()
+    pistas = ('egress', 'quota', 'restricted', 'timeout', 'timed out',
+              'connection', 'unavailable', 'temporarily', 'getaddrinfo',
+              'max retries', 'bad gateway', 'service for this project')
+    return any(p in texto for p in pistas)
+
+
+ERROR_BASE_CAIDA = ('El sistema no está disponible en este momento. '
+                    'No es tu contraseña: probá de nuevo en unos minutos.')
+
+
 @login_manager.user_loader
 def load_user(user_id):
     try:
@@ -129,7 +158,12 @@ def api_login():
                      .single() \
                      .execute()
         user_data = res.data
-    except Exception:
+    except Exception as e:
+        if _base_caida(e):
+            # 503 y no 401: que el cliente sepa que no es su clave, y que
+            # quede en el log como caida y no como intento fallido.
+            print(f"[ERROR login] base caida: {type(e).__name__}: {str(e)[:300]}")
+            return jsonify({'error': ERROR_BASE_CAIDA}), 503
         return jsonify({'error': 'Usuario o contraseña incorrectos'}), 401
 
     if not user_data:
