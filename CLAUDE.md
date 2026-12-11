@@ -7,7 +7,10 @@ Permite ver el catálogo de productos con precios, armar pedidos y consultar el 
 ## Stack
 - **Backend**: Python / Flask + Flask-Login + Supabase (PostgreSQL)
 - **Frontend**: Vanilla JS + HTML + CSS (sin frameworks)
-- **Deploy**: Render (free tier) — se duerme tras 15 min de inactividad
+- **Deploy**: Render, plan **Starter (USD 7/mes)** — 0.5 CPU / 512 MB, no se duerme.
+  Ojo: Render y Supabase son facturas SEPARADAS. Render pago no da cuota de Supabase.
+- **Base de datos**: Supabase, plan **Free** (5 GB de egress/mes). El 11/12/2026 el
+  proyecto se corto por `exceed_egress_quota` y se cayo todo el login.
 - **Repo**: github.com/saucesit/fedafar-tools (branch: main)
 
 ## Archivos clave
