@@ -2262,6 +2262,7 @@ def api_wa_ingest():
         for filas_c in grupos.values():
             sb.table('wa_contactos').upsert(filas_c, on_conflict='chat_id').execute()
         _companero_clasificar()
+        invalidar_resumen_wa()   # entraron mensajes: el resumen cacheado quedo viejo
         return jsonify({'ok': True, 'recibidos': len(filas)})
     except Exception as e:
         print(f"[ERROR] wa_ingest: {e}")
@@ -2354,10 +2355,41 @@ def companero_sw():
     resp.headers['Cache-Control'] = 'no-cache'
     return resp
 
+# El resumen baja los mensajes de 7 dias ENTEROS de Supabase (unos 215 KB) para
+# contarlos en Python, y el panel lo pide cada 60 s. Con una sola pestaña abierta
+# eso son 302 MB/dia = 8.9 GB/mes: fue lo que agoto la cuota de egress el
+# 11/12/2026 y dejo a las farmacias sin poder entrar (la base entera pesa 6.4 MB).
+#
+# Los mensajes solo cambian cuando entra un lote por /api/wa/ingest, asi que el
+# resultado se cachea y se invalida ahi. N pestañas abiertas pasan a costar lo
+# mismo que una, y entre lote y lote no se consulta nada. El TTL es la red de
+# seguridad por si algo escribe sin pasar por el ingest.
+_wa_resumen_cache = {'t': 0.0, 'datos': None}
+_WA_RESUMEN_TTL = 60      # sin novedades, se recalcula como mucho cada minuto
+_WA_RESUMEN_PISO = 30     # con novedades, igual no mas de una consulta cada 30 s
+
+def invalidar_resumen_wa():
+    """Entraron mensajes: el resumen quedo viejo, pero con un piso.
+
+    Sin el piso, un lote de la extension cada pocos segundos hacia que cada
+    poll del panel volviera a bajar los 7 dias enteros, y el cache no servia
+    de nada. Con el piso, el peor caso queda acotado a 2 consultas por minuto
+    pase lo que pase, y el panel igual refresca cada 60 s, asi que nadie ve
+    datos mas viejos que antes.
+    """
+    import time as _t
+    if _t.time() - _wa_resumen_cache['t'] >= _WA_RESUMEN_PISO:
+        _wa_resumen_cache['datos'] = None
+
+
 @app.route('/api/companero/resumen', methods=['GET'])
 @admin_required
 def api_companero_resumen():
     try:
+        import time as _t
+        if (_wa_resumen_cache['datos'] is not None
+                and _t.time() - _wa_resumen_cache['t'] < _WA_RESUMEN_TTL):
+            return jsonify(_wa_resumen_cache['datos'])
         msgs = _wa_traer(_wa_desde(7))
         inicio_hoy = datetime.now(_AR).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
         hoy = [m for m in msgs if datetime.fromisoformat(m['t']) >= inicio_hoy]
@@ -2375,7 +2407,7 @@ def api_companero_resumen():
         sin_clasificar = sum(1 for m in msgs if not m.get('categoria'))
         if sin_clasificar:
             _companero_clasificar()
-        return jsonify({
+        salida_json = {
             'sin_clasificar': sin_clasificar,
             'hoy': {'mensajes': len(hoy), 'entrantes': sum(1 for m in hoy if not m['from_me']),
                     'salientes': sum(1 for m in hoy if m['from_me']), 'chats': len(chats_hoy)},
@@ -2387,7 +2419,9 @@ def api_companero_resumen():
                             for m in importantes],
             'clasificador_activo': any(m.get('categoria') for m in msgs),
             'ultimo_mensaje': ultimo,
-        })
+        }
+        _wa_resumen_cache.update({'t': _t.time(), 'datos': salida_json})
+        return jsonify(salida_json)
     except Exception as e:
         print(f"[ERROR] companero_resumen: {e}")
         return jsonify({'error': 'Error interno del servidor'}), 500

@@ -624,7 +624,19 @@ async function iniciar() {
   renderNav(); renderMain();
   await cargar();
   cargarSug();
-  if (!window._timer) { window._timer = setInterval(cargar, 60000); setInterval(cargarSug, 20000); }
+  // Solo se consulta con la pestaña a la vista. Antes seguia pidiendo cada 60 s
+  // aunque el navegador estuviera minimizado durante dias: eso, con el resumen
+  // bajando 7 dias de mensajes en cada llamada, agoto la cuota de egress de
+  // Supabase el 11/12/2026 y dejo a las farmacias sin poder entrar.
+  // Al volver a la pestaña refresca enseguida, asi no se ve nada viejo.
+  if (!window._timer) {
+    const vivo = (fn, ms) => setInterval(() => { if (!document.hidden) fn(); }, ms);
+    window._timer = vivo(cargar, 60000);
+    vivo(cargarSug, 20000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) { cargar(); cargarSug(); }
+    });
+  }
 }
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/companero/sw.js', { scope: '/companero/' }).catch(() => {});

@@ -233,7 +233,7 @@ function showApp() {
     const waSugBtn = document.getElementById('wa-sug-btn');
     if (waSugBtn) {
         waSugBtn.classList.toggle('hidden', tipo !== 'admin');
-        if (tipo === 'admin') { actualizarBadgeWaSug(); if (!window._waSugTimer) window._waSugTimer = setInterval(actualizarBadgeWaSug, 30000); }
+        if (tipo === 'admin') { actualizarBadgeWaSug(); if (!window._waSugTimer) window._waSugTimer = setInterval(() => { if (!document.hidden) actualizarBadgeWaSug(); }, 30000); }   // solo con la pestaña a la vista: ver egress 11/12/2026
     }
 
     // Venta Inf: todo el personal interno
