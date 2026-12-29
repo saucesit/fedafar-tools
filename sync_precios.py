@@ -16,7 +16,9 @@ Requisitos en .env:
 """
 
 import os
+import re
 import shutil
+import time
 import requests
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PWTimeout
@@ -190,6 +192,48 @@ def _num(txt):
         return None
 
 
+def _total_paginas(page):
+    """Cuantas paginas dice tener la grilla ("Pagina N de M"), o None."""
+    try:
+        m = re.search(r"P[\u00e1a]gina\s+(\d+)\s+de\s+(\d+)",
+                      page.evaluate("() => document.body.innerText"))
+        return int(m.group(2)) if m else None
+    except Exception:
+        return None
+
+
+def _pagina_actual(page):
+    try:
+        m = re.search(r"P[\u00e1a]gina\s+(\d+)\s+de\s+(\d+)",
+                      page.evaluate("() => document.body.innerText"))
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _click_sig(page, segundos=25):
+    """Pasa de pagina esperando a que CAMBIE el indicador, no un tiempo fijo.
+
+    El codigo anterior hacia `sig.click()` + `wait_for_timeout(2600)`. Los links
+    del paginador son postbacks de GeneXus: si el server tarda mas de esos 2,6 s,
+    se lee el DOM viejo, las filas salen repetidas, `nuevas == 0` y el bucle
+    cortaba **creyendo que habia terminado**. Eso paso el 29/12/2026: leyo 34 de
+    38 paginas y desaparecieron 51 productos de la T a la Z (TELA, TRAMADOL,
+    VALUCA, VIRILON, ZOLTENK...), 30 de ellos con stock.
+    """
+    antes = _pagina_actual(page)
+    try:
+        page.get_by_text("Sig", exact=True).first.click()
+    except Exception:
+        return False
+    t0 = time.time()
+    while time.time() - t0 < segundos:
+        if _pagina_actual(page) != antes:
+            return True
+        page.wait_for_timeout(400)
+    return False
+
+
 def leer_grilla(page: Page):
     """Pagina la grilla de articulos y devuelve las filas con los 3 precios."""
     try:
@@ -206,32 +250,44 @@ def leer_grilla(page: Page):
         pass
 
     filas, vistos, pag = [], set(), 0
+    total = _total_paginas(page)
     while pag < 80:
         pag += 1
-        nuevas = 0
         for r in page.evaluate(JS_FILAS):
             k = '|'.join(r)
             if k not in vistos:
                 vistos.add(k)
                 filas.append(r)
-                nuevas += 1
-        if nuevas == 0:
+        if total and pag >= total:
             break
         try:
             sig = page.get_by_text("Sig", exact=True).first
             if not sig.is_visible():
                 break
-            sig.click()
-            page.wait_for_timeout(2600)
         except Exception:
             break
-    print(f"  [OK] {len(filas)} filas leidas de la grilla ({pag} paginas).")
+        if not _click_sig(page):
+            # No se pudo avanzar. NO cortamos en silencio: devolver una lista
+            # corta hace desaparecer productos de la app sin que nadie se entere.
+            print(f"  [ERROR] me quede trabado en la pagina {pag}"
+                  f"{' de ' + str(total) if total else ''}.")
+            return None
+
+    leidas, esperadas = pag, total
+    print(f"  [OK] {len(filas)} filas leidas de la grilla ({leidas} paginas"
+          f"{' de ' + str(esperadas) if esperadas else ''}).")
+    if esperadas and leidas < esperadas:
+        print(f"  [ERROR] falta la cola de la grilla: lei {leidas} de {esperadas} paginas.")
+        return None
     return filas
 
 
 def guardar_lista(filas) -> bool:
     """Arma price_list.xlsx con Codigo/Articulo/Laboratorio/Costo/Contado/CtaCte."""
     import pandas as pd
+    if not filas:
+        print("  [ERROR] la grilla vino incompleta: NO piso price_list.xlsx.")
+        return False
     datos = []
     for r in filas:
         costo, contado, ctacte = _num(r[10]), _num(r[11]), _num(r[12])
@@ -239,8 +295,19 @@ def guardar_lista(filas) -> bool:
             continue
         datos.append({'Código': r[5], 'Artículo': r[6], 'Laboratorio': r[8],
                       'Precio Costo': costo, 'Contado': contado, 'Cta Cte': ctacte})
-    if len(datos) < 400:
-        print(f"  [AVISO] solo {len(datos)} productos con precio: parece incompleto.")
+    # Piso de seguridad relativo: comparar contra la lista que ya tenemos.
+    # El piso fijo de 400 era inutil: el 29/12 se escribieron 484 productos
+    # faltando 51 y no salto nada. La lista crece de a poco; una caida brusca
+    # es siempre un scraping cortado, no productos dados de baja.
+    anterior = 0
+    try:
+        anterior = len(pd.read_excel(OUTPUT_PATH))
+    except Exception:
+        pass
+    piso = max(400, int(anterior * 0.95)) if anterior else 400
+    if len(datos) < piso:
+        print(f"  [ERROR] solo {len(datos)} productos con precio "
+              f"(antes habia {anterior}, piso {piso}): NO piso price_list.xlsx.")
         return False
     con_cc = sum(1 for d in datos if d['Cta Cte'])
     pd.DataFrame(datos).to_excel(OUTPUT_PATH, index=False)
