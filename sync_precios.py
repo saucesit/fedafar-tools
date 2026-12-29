@@ -20,6 +20,8 @@ import re
 import shutil
 import time
 import requests
+
+import gx_paginacion as gxp
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PWTimeout
 
@@ -193,45 +195,15 @@ def _num(txt):
 
 
 def _total_paginas(page):
-    """Cuantas paginas dice tener la grilla ("Pagina N de M"), o None."""
-    try:
-        m = re.search(r"P[\u00e1a]gina\s+(\d+)\s+de\s+(\d+)",
-                      page.evaluate("() => document.body.innerText"))
-        return int(m.group(2)) if m else None
-    except Exception:
-        return None
+    return gxp.total_paginas(page)
 
 
 def _pagina_actual(page):
-    try:
-        m = re.search(r"P[\u00e1a]gina\s+(\d+)\s+de\s+(\d+)",
-                      page.evaluate("() => document.body.innerText"))
-        return int(m.group(1)) if m else None
-    except Exception:
-        return None
+    return gxp.pagina_actual(page)
 
 
 def _click_sig(page, segundos=25):
-    """Pasa de pagina esperando a que CAMBIE el indicador, no un tiempo fijo.
-
-    El codigo anterior hacia `sig.click()` + `wait_for_timeout(2600)`. Los links
-    del paginador son postbacks de GeneXus: si el server tarda mas de esos 2,6 s,
-    se lee el DOM viejo, las filas salen repetidas, `nuevas == 0` y el bucle
-    cortaba **creyendo que habia terminado**. Eso paso el 29/12/2026: leyo 34 de
-    38 paginas y desaparecieron 51 productos de la T a la Z (TELA, TRAMADOL,
-    VALUCA, VIRILON, ZOLTENK...), 30 de ellos con stock.
-    """
-    antes = _pagina_actual(page)
-    try:
-        page.get_by_text("Sig", exact=True).first.click()
-    except Exception:
-        return False
-    t0 = time.time()
-    while time.time() - t0 < segundos:
-        if _pagina_actual(page) != antes:
-            return True
-        page.wait_for_timeout(400)
-    return False
+    return gxp.ir_a_siguiente(page, segundos=segundos)
 
 
 def leer_grilla(page: Page):

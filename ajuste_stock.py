@@ -26,11 +26,15 @@ Debe correr en una máquina dentro de la red (IP 192.168.0.35 es LAN).
 """
 
 import os
+import re
 import sys
+import time
 import argparse
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PWTimeout
+
+import gx_paginacion as gxp
 
 load_dotenv()
 
@@ -46,6 +50,9 @@ FEDAFAR_PASS = os.getenv("FEDAFAR_PASS")
 BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
 
 WW_URL       = f"{BASE_URL}/alm_movimientosstockww.aspx"
+# Confirmar un movimiento grande puede tardar minutos. Que se agote no
+# significa que fallo: quien decide es _ultimo_mov_ventainf().
+CONFIRM_TIMEOUT_MS = int(os.getenv("CONFIRM_TIMEOUT_MS", "180000"))
 
 # Cabecera fija del movimiento
 TIPO_MOV_EGRESO = "2"                 # 0=Ninguno 1=INGRESO 2=EGRESO 3=DEVOL 4=DESCARTE
@@ -622,24 +629,127 @@ def cargar_renglon(page: Page, i: int, nombre, cantidad, codigo=None, lote=None)
 
 
 # ── Confirmar o cancelar ────────────────────────────────────────────────────────
-def finalizar(page: Page) -> bool:
+_JS_FILAS_WW = """
+  () => {
+    const t = [...document.querySelectorAll('table')]
+        .map(x => ({t:x, n:x.querySelectorAll('tr').length}))
+        .sort((a,b)=>b.n-a.n)[0];
+    if (!t) return [];
+    return [...t.t.querySelectorAll('tr')]
+        .map(tr => [...tr.querySelectorAll('td')].map(c => (c.textContent||'').trim()))
+        .filter(r => r.length > 6);
+  }
+"""
+
+
+def _nros_de_pagina(page: Page):
+    nros = []
+    for r in page.evaluate(_JS_FILAS_WW):
+        try: nros.append(int(re.sub(r"\D", "", r[3])))
+        except Exception: pass
+    return nros
+
+
+def _click_paginador(page: Page, texto: str, segundos: int = 15) -> bool:
+    return gxp.ir_a_siguiente(page, texto=texto, segundos=segundos)
+
+
+def _ultimo_mov_ventainf(page: Page):
+    """Nro del ultimo movimiento EGRESO con detalle VENTA INF que hay en Genexus.
+
+    Es la unica forma honesta de saber si el alta se grabo. Antes se deducia de
+    la URL (`"INS" not in page.url`), que es adivinar.
+
+    OJO con la paginacion: GeneXus **recuerda en que pagina quedo la grilla**
+    entre sesiones. La primera version de esto leia esa pagina recordada y el 19
+    y 20/12 cayo en la ultima (los movimientos mas VIEJOS): devolvio 11147 en vez
+    de 11243 y dio por fallados dos movimientos que en realidad nunca se
+    intentaron grabar. Por eso se vuelve siempre a la pagina 1.
+
+    Devuelve 0 si no hay ninguno, -1 si no se pudo leer (sin dato no se confirma).
+    """
+    try:
+        page.goto(WW_URL, timeout=30000)
+        page.wait_for_load_state("networkidle", timeout=30000)
+        page.fill("#vFILTERFULLTEXT", DETALLE_DEFAULT)
+        page.press("#vFILTERFULLTEXT", "Enter")
+        page.wait_for_load_state("networkidle", timeout=30000)
+
+        for _ in range(40):                       # volver a la primera pagina
+            pag = gxp.pagina_actual(page)
+            if pag is None or pag == 1:
+                break
+            if not _click_paginador(page, "Ant"):
+                print("  (no pude volver a la pagina 1 de la grilla)")
+                return -1
+
+        nros = _nros_de_pagina(page)
+        if not nros:
+            return 0
+
+        # Con el orden normal (Nro descendente) el maximo esta en la pagina 1.
+        # Si la grilla quedara ordenada al reves, hay que recorrerla entera.
+        tot = gxp.total_paginas(page)
+        if nros[0] < nros[-1] and tot and tot > 1:
+            for _ in range(tot - 1):
+                if not _click_paginador(page, "Sig"):
+                    break
+                nros += _nros_de_pagina(page)
+
+        return max(nros)
+    except Exception as e:
+        print(f"  (no pude leer la grilla de movimientos: {str(e)[:90]})")
+        return -1
+
+
+def finalizar(page: Page, nro_antes: int = None) -> bool:
+    """Confirma el movimiento y VERIFICA contra la grilla que haya quedado grabado.
+
+    El `expect_navigation(networkidle, 15000)` anterior era el bug que tenia
+    frenado el impacto desde el 29/10: con muchos renglones Genexus tarda mas de
+    15 s, saltaba TimeoutError y el script moria ANTES de marcar las ventas, asi
+    que al dia siguiente volvia a levantar las mismas mas las nuevas. Ahora la
+    espera es larga y tolerante, y el exito no se deduce: se comprueba mirando si
+    aparecio un movimiento nuevo.
+    """
     shot = os.path.join(BASE_DIR, "ajuste_debug.png")
     page.screenshot(path=shot, full_page=True)
     print(f"  Screenshot del estado: {shot}")
     if DRY_RUN:
-        print("  DRY_RUN activo → NO se confirma. Cancelando (BTNTRN_CANCEL)...")
+        print("  DRY_RUN activo -> NO se confirma. Cancelando (BTNTRN_CANCEL)...")
         try:
             page.click("#BTNTRN_CANCEL")
             page.wait_for_load_state("networkidle", timeout=10000)
         except Exception as e:
             print(f"  (no se pudo cancelar limpio: {e})")
         return False
-    print("  ⚠ CONFIRMANDO movimiento (BTNTRN_ENTER) — impacta stock...")
-    with page.expect_navigation(wait_until="networkidle", timeout=15000):
+
+    if nro_antes is None:
+        nro_antes = _ultimo_mov_ventainf(page)
+        print(f"  Ultimo movimiento VENTA INF antes de confirmar: {nro_antes}")
+        if not _form_alta_listo(page):
+            print("  Perdi el formulario al ir a mirar la grilla. Aborto este dia.")
+            return False
+
+    print("  CONFIRMANDO movimiento (BTNTRN_ENTER) - impacta stock...")
+    try:
         page.click("#BTNTRN_ENTER")
-    ok = "alm_movimientosstock.aspx" not in page.url or "INS" not in page.url
-    print("  Movimiento grabado." if ok else "  ⚠ Revisar: seguimos en el form (¿error de validación?).")
-    return ok
+    except Exception as e:
+        print(f"  No pude ni clickear Confirmar: {str(e)[:90]}")
+        return False
+    # Esperamos de verdad (Genexus puede tardar minutos con muchos renglones),
+    # pero que se agote NO significa que fallo: lo decide la grilla.
+    try:
+        page.wait_for_load_state("networkidle", timeout=CONFIRM_TIMEOUT_MS)
+    except Exception:
+        print(f"  (la pagina no quedo quieta en {CONFIRM_TIMEOUT_MS//1000}s; voy a verificar igual)")
+
+    nro_despues = _ultimo_mov_ventainf(page)
+    if nro_despues > nro_antes >= 0:
+        print(f"  Movimiento grabado. Nro {nro_despues} (antes {nro_antes}).")
+        return True
+    print(f"  NO se grabo: la grilla sigue en {nro_despues} (antes {nro_antes}).")
+    return False
 
 
 # ── Integración con VENTA INF (impactar ventas del día) ────────────────────────
@@ -669,61 +779,113 @@ def leer_ventas_pendientes(sb, fecha=None):
     return filas
 
 
-def impactar_ventas_inf(page, fecha=None):
-    """Lee las ventas pendientes, las agrega por producto y las egresa en un único
-    movimiento de EGRESO. En DRY_RUN cancela. Solo con DRY_RUN=0 confirma, registra
-    los pendientes en stock_pendiente y marca las ventas como impactadas."""
+def _dia_ar(v):
+    """Fecha AR (UTC-3) de una venta, como YYYY-MM-DD."""
+    dt = datetime.fromisoformat(str(v['creado_en']).replace('Z', '+00:00'))
+    return dt.astimezone(timezone(timedelta(hours=-3))).date().isoformat()
+
+
+def impactar_un_dia(page, sb, dia, ventas):
+    """Un movimiento de EGRESO para UN dia. Marca solo las ventas de ese dia.
+
+    Devuelve True si quedo grabado y marcado.
+    """
     from venta_inf_reporte import agregar_items
+    ag = agregar_items(ventas)
+    items = [{"nombre": n, "cantidad": ag[n]["cantidad"]} for n in sorted(ag)]
+    print(f"\n  === {dia} : {len(ventas)} ventas, {len(items)} productos ===")
+
+    # Primero la foto de la grilla, DESPUES el formulario: mirar la grilla navega
+    # fuera del alta, asi que hacerlo al reves obligaba a rearmar todo.
+    nro_antes = _ultimo_mov_ventainf(page)
+    if nro_antes < 0:
+        print("  No pude leer la grilla; sin verificacion no confirmo."); return False
+    if not abrir_alta(page):
+        print("  No pude abrir el alta. Corto aca."); return False
+    if not cargar_cabecera(page, DETALLE_DEFAULT):
+        print("  No pude cargar la cabecera. Corto aca."); return False
+
+    r = cargar_movimiento(page, items)
+    print(f"  Renglones cargados: {len(r['detalle'])} - sin stock en lotes: {len(r['pendientes'])}")
+    for p in r["pendientes"]:
+        print(f"    pendiente: {p['nombre']} x{p['cantidad']:g} ({p['motivo']})")
+
+    if DRY_RUN:
+        print("  DRY_RUN -> no se confirma ni se marca nada.")
+        finalizar(page)
+        return False
+
+    if not r["detalle"]:
+        print("  Nada para egresar este dia (sin stock en lotes). No confirmo, pero marco las ventas.")
+    elif not finalizar(page, nro_antes=nro_antes):
+        print("  El movimiento NO se confirmo. NO marco las ventas de este dia.")
+        return False
+
+    for p in r["pendientes"]:
+        try:
+            sb.table('stock_pendiente').insert({
+                'articulo_nombre': p['nombre'], 'cantidad': p['cantidad'],
+                'fecha': dia, 'motivo': p['motivo'],
+            }).execute()
+        except Exception as e:
+            print(f"    (no pude registrar pendiente {p['nombre']}: {str(e)[:70]})")
+
+    marcadas = 0
+    for v in ventas:
+        try:
+            sb.table('ventas_inf').update({'impactado_stock': True}).eq('id', v['id']).execute()
+            marcadas += 1
+        except Exception as e:
+            print(f"    (no pude marcar la venta {v['id']}: {str(e)[:70]})")
+    print(f"  OK {dia}: {marcadas}/{len(ventas)} ventas marcadas como impactadas.")
+    return marcadas == len(ventas)
+
+
+def impactar_ventas_inf(page, fecha=None, max_dias=None):
+    """Impacta las ventas pendientes de VENTA INF, UN DIA POR MOVIMIENTO.
+
+    Antes armaba un unico movimiento con todo lo pendiente. Eso fallaba cada vez
+    mas seguido a medida que el atraso crecia (mas renglones -> Genexus tarda mas
+    -> timeout -> no marca -> mas atraso), hasta acumular 154 ventas desde el
+    29/10. Partido por dia, un dia que falla no arrastra a los demas: los
+    anteriores ya quedaron grabados y marcados.
+    """
     sb = _sb_local()
     ventas = leer_ventas_pendientes(sb, fecha)
     if not ventas:
         print("  No hay ventas/consumos pendientes de impactar."); return
 
-    ag = agregar_items(ventas)                       # {nombre: {cantidad, lab}} (venta+consumo)
-    items = [{"nombre": n, "cantidad": ag[n]["cantidad"]} for n in sorted(ag)]
-    print(f"  Ventas a impactar: {len(ventas)} · productos: {len(items)}")
-    for it in items:
-        print(f"    - {it['nombre']}  x{it['cantidad']:g}")
+    por_dia = {}
+    for v in ventas:
+        por_dia.setdefault(_dia_ar(v), []).append(v)
+    dias = sorted(por_dia)
+    if max_dias:
+        dias = dias[:max_dias]
+    print(f"  Pendientes: {len(ventas)} ventas en {len(por_dia)} dias. Proceso {len(dias)}.")
+    print(f"  Dias: {', '.join(dias)}")
 
-    if not cargar_cabecera(page, DETALLE_DEFAULT):
-        print("  ⚠ No se pudo cargar la cabecera. Aborto."); return
-    r = cargar_movimiento(page, items)
-    print(f"  Renglones cargados: {len(r['detalle'])} · pendientes: {len(r['pendientes'])}")
-    for p in r["pendientes"]:
-        print(f"    ⚠ pendiente: {p['nombre']} x{p['cantidad']:g} ({p['motivo']})")
-
-    hoy = fecha or datetime.now(timezone(timedelta(hours=-3))).date().isoformat()
+    hechos, fallados = [], []
+    for dia in dias:
+        try:
+            ok = impactar_un_dia(page, sb, dia, por_dia[dia])
+        except Exception as e:
+            print(f"  ERROR inesperado en {dia}: {type(e).__name__}: {str(e)[:120]}")
+            ok = False
+        (hechos if ok else fallados).append(dia)
+        if not ok and not DRY_RUN:
+            print("  Freno la corrida: prefiero dejarlo a medias prolijo que seguir a ciegas.")
+            break
 
     if DRY_RUN:
-        print("  DRY_RUN → NO se confirma ni se marca nada. (screenshot + cancel)")
-        finalizar(page)
+        # En DRY_RUN impactar_un_dia siempre devuelve False (cancela a proposito),
+        # asi que contarlos como fallados es enganoso: lo que se probo, anduvo.
+        print(f"\n  === RESUMEN (DRY_RUN) === dias simulados: {len(dias)}")
+        print(f"    {', '.join(dias)}")
+        print("    No se confirmo ni se marco nada. Para impactar de verdad: DRY_RUN=0")
         return
-
-    if not r["detalle"]:
-        print("  Nada para egresar (sin stock en lotes). No se confirma el movimiento.")
-    else:
-        ok = finalizar(page)                         # confirma (BTNTRN_ENTER)
-        if not ok:
-            print("  ⚠ El movimiento NO se confirmó. No marco las ventas."); return
-
-    # Registrar pendientes en Supabase (alerta de la app)
-    for p in r["pendientes"]:
-        try:
-            sb.table('stock_pendiente').insert({
-                'articulo_nombre': p['nombre'], 'cantidad': p['cantidad'],
-                'fecha': hoy, 'motivo': p['motivo'],
-            }).execute()
-        except Exception as e:
-            print(f"    (no pude registrar pendiente {p['nombre']}: {e})")
-
-    # Marcar las ventas como impactadas
-    ids = [v['id'] for v in ventas]
-    try:
-        for vid in ids:
-            sb.table('ventas_inf').update({'impactado_stock': True}).eq('id', vid).execute()
-        print(f"  ✅ {len(ids)} ventas marcadas como impactadas.")
-    except Exception as e:
-        print(f"  ⚠ No pude marcar todas las ventas como impactadas: {e}")
+    print(f"\n  === RESUMEN === dias OK: {len(hechos)} - dias con problema: {len(fallados)}")
+    if hechos:    print(f"    OK      : {', '.join(hechos)}")
+    if fallados:  print(f"    problema: {', '.join(fallados)}")
 
 
 # ── Main ────────────────────────────────────────────────────────────────────────
@@ -742,6 +904,8 @@ def main():
     ap.add_argument("--impactar", action="store_true",
                     help="Impacta en stock las ventas/consumos pendientes de VENTA INF (Supabase).")
     ap.add_argument("--fecha", default=None, help="Con --impactar: limitar a ese día (YYYY-MM-DD, hora AR).")
+    ap.add_argument("--dias", type=int, default=None,
+                    help="Con --impactar: procesar como mucho N días (de más viejo a más nuevo).")
     args = ap.parse_args()
 
     if not FEDAFAR_USER or not FEDAFAR_PASS:
@@ -757,8 +921,8 @@ def main():
         try:
             if not do_login(page):   return
             if args.impactar:
-                if not abrir_alta(page): return
-                impactar_ventas_inf(page, fecha=args.fecha)
+                # el alta se abre dentro del loop, un formulario por dia
+                impactar_ventas_inf(page, fecha=args.fecha, max_dias=args.dias)
                 print("=== Fin ===")
                 return
             if not abrir_alta(page):                     return

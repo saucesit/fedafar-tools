@@ -43,6 +43,8 @@ FEDAFAR_PASS = os.getenv("FEDAFAR_PASS")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
+import gx_paginacion as gxp
+
 # La grilla de Detalle de la factura muestra 15 renglones por página y se avanza
 # con el link "Sig". El script leía SOLO la primera página, así que toda factura
 # de más de 15 renglones quedaba truncada en silencio: se guardaban 15 ítems y
@@ -349,6 +351,7 @@ def scrape_factura(page: Page, factura_id: int) -> tuple:
 
         col    = None
         vistos = set()
+        trunco = False
 
         for nro_pagina in range(1, MAX_PAGINAS_DETALLE + 1):
             # La tabla se vuelve a buscar en cada página: el "Sig" hace un
@@ -381,14 +384,31 @@ def scrape_factura(page: Page, factura_id: int) -> tuple:
             sig = page.get_by_role("link", name="Sig", exact=True)
             if sig.count() == 0:
                 break
-            try:
-                sig.first.click()
-                page.wait_for_timeout(1600)
-            except Exception:
+            # Antes: sig.click() + wait_for_timeout(1600). Los links de
+            # paginacion de GeneXus son postbacks que no disparan navegacion:
+            # si el server tardaba mas de 1,6 s se leia el DOM viejo, las filas
+            # salian repetidas y el bucle cortaba creyendo que habia terminado,
+            # truncando la factura en silencio. Ver gx_paginacion.
+            if not gxp.ir_a_siguiente(page):
+                print(f"    WARN: factura {factura_id}: no pude pasar de la "
+                      f"pagina {nro_pagina} del detalle. Puede faltar detalle.")
+                trunco = True
                 break
         else:
             print(f"    WARN: factura {factura_id} llegó al tope de "
                   f"{MAX_PAGINAS_DETALLE} páginas de detalle.")
+            trunco = True
+
+        # Conteo real del contenido: los renglones vienen numerados 1..N. Un
+        # hueco o un arranque distinto de 1 significa que algo se perdio, sea
+        # por paginacion cortada o por una fila que no se pudo leer. Contar
+        # paginas no alcanza; esto mira los datos.
+        ok_seq, detalle_seq = gxp.secuencia_completa(i["item_num"] for i in items)
+        if not ok_seq:
+            print(f"    WARN: factura {factura_id}: detalle incompleto ({detalle_seq}).")
+            trunco = True
+        if trunco:
+            totales["detalle_incompleto"] = True
 
     except Exception as e:
         print(f"    WARN ítems: {e}")
